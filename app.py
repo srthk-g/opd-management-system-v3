@@ -169,6 +169,10 @@ def bed_book():
 def register_doctor():
     error = None
     if request.method == "POST":
+        registration_code = request.form.get("registration_code", "")
+        configured_code = os.environ.get("DOCTOR_REGISTRATION_CODE", "")
+        if not configured_code or not hmac.compare_digest(registration_code, configured_code):
+            return render_template("register_doctor.html", error="Doctor registration requires an administrator-issued code."), 403
         db = get_db()
         try:
             db.execute(
