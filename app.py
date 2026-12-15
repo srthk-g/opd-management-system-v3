@@ -1,10 +1,22 @@
 from flask import Flask, render_template, request, redirect, session, url_for
 import sqlite3
 import hashlib
+import hmac
 import os
+from datetime import timedelta
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "opd_secret_key_change_in_prod")
+_secret_key = os.environ.get("SECRET_KEY")
+if not _secret_key and os.environ.get("FLASK_ENV") == "production":
+    raise RuntimeError("SECRET_KEY must be configured in production.")
+app.secret_key = _secret_key or os.urandom(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+)
 
 # Always resolve DB relative to current working directory (where gunicorn is launched)
 DB_PATH = os.path.join(os.path.abspath(os.path.dirname(__file__)), "hospital.db")
@@ -15,7 +27,15 @@ def get_db():
     return conn
 
 def hash_password(password):
-    return hashlib.sha256(password.encode()).hexdigest()
+    return generate_password_hash(password, method="scrypt")
+
+def verify_password(stored_hash, password):
+    if not stored_hash:
+        return False
+    if stored_hash.startswith(("scrypt:", "pbkdf2:")):
+        return check_password_hash(stored_hash, password)
+    legacy = hashlib.sha256(password.encode()).hexdigest()
+    return hmac.compare_digest(stored_hash, legacy)
 
 def compute_status(qty):
     if qty == 0:
@@ -67,12 +87,17 @@ def login_patient():
     error = None
     if request.method == "POST":
         db = get_db()
-        user = db.execute(
-            "SELECT * FROM patients WHERE phone=? AND password=?",
-            (request.form["phone"], hash_password(request.form["password"]))
-        ).fetchone()
+        user = db.execute("SELECT * FROM patients WHERE phone=?", (request.form["phone"],)).fetchone()
+        if user and verify_password(user["password"], request.form["password"]):
+            if not user["password"].startswith(("scrypt:", "pbkdf2:")):
+                db.execute("UPDATE patients SET password=? WHERE id=?", (hash_password(request.form["password"]), user["id"]))
+                db.commit()
+        else:
+            user = None
         db.close()
         if user:
+            session.clear()
+            session.permanent = True
             session["patient_id"] = user["id"]
             session["patient_name"] = user["name"]
             return redirect(url_for("patient_dashboard"))
@@ -165,12 +190,17 @@ def login_doctor():
     error = None
     if request.method == "POST":
         db = get_db()
-        doctor = db.execute(
-            "SELECT * FROM doctors WHERE doctor_id=? AND password=?",
-            (request.form["doctor_id"], hash_password(request.form["password"]))
-        ).fetchone()
+        doctor = db.execute("SELECT * FROM doctors WHERE doctor_id=?", (request.form["doctor_id"],)).fetchone()
+        if doctor and verify_password(doctor["password"], request.form["password"]):
+            if not doctor["password"].startswith(("scrypt:", "pbkdf2:")):
+                db.execute("UPDATE doctors SET password=? WHERE id=?", (hash_password(request.form["password"]), doctor["id"]))
+                db.commit()
+        else:
+            doctor = None
         db.close()
         if doctor:
+            session.clear()
+            session.permanent = True
             session["doctor_id"] = doctor["id"]
             session["doctor_name"] = doctor["name"]
             return redirect(url_for("doctor_dashboard"))
@@ -298,12 +328,17 @@ def login_inventory():
     error = None
     if request.method == "POST":
         db = get_db()
-        manager = db.execute(
-            "SELECT * FROM inventory_managers WHERE manager_id=? AND password=?",
-            (request.form["manager_id"], hash_password(request.form["password"]))
-        ).fetchone()
+        manager = db.execute("SELECT * FROM inventory_managers WHERE manager_id=?", (request.form["manager_id"],)).fetchone()
+        if manager and verify_password(manager["password"], request.form["password"]):
+            if not manager["password"].startswith(("scrypt:", "pbkdf2:")):
+                db.execute("UPDATE inventory_managers SET password=? WHERE id=?", (hash_password(request.form["password"]), manager["id"]))
+                db.commit()
+        else:
+            manager = None
         db.close()
         if manager:
+            session.clear()
+            session.permanent = True
             session["inventory_manager"] = True
             session["manager_id"] = request.form["manager_id"]
             return redirect(url_for("inventory"))
